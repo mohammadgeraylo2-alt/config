@@ -7,6 +7,7 @@ Gemini (سناریو + تصویر) -> ربات صداساز تلگرام (Teleth
     python bot.py         # اجرای ربات
 """
 import asyncio
+import base64
 import io
 import json
 import logging
@@ -16,6 +17,7 @@ import shutil
 import sys
 import uuid
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
@@ -29,7 +31,7 @@ import edge_tts
 from bidi.algorithm import get_display
 from google import genai
 from google.genai import types
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     ApplicationBuilder,
@@ -63,6 +65,10 @@ FPS = int(os.getenv("FPS") or 30)
 EDGE_VOICE = os.getenv("EDGE_VOICE", "fa-IR-DilaraNeural")
 TEXT_MODEL = os.getenv("TEXT_MODEL", "gemini-2.5-flash")
 IMAGE_MODEL = os.getenv("IMAGE_MODEL", "gemini-2.5-flash-image")
+# ترتیب منابع تصویر؛ مثلاً: cloudflare,gemini,pollinations
+IMAGE_PROVIDERS = [p.strip() for p in os.getenv("IMAGE_PROVIDERS", "cloudflare,gemini").split(",") if p.strip()]
+CF_ACCOUNT = os.getenv("CF_ACCOUNT_ID") or os.getenv("CLOUDFLARE_ACCOUNT_ID", "")
+CF_TOKEN = os.getenv("CF_API_TOKEN") or os.getenv("CLOUDFLARE_API_TOKEN", "")
 
 W, H = 1080, 1920            # خروجی نهایی
 SRC_W, SRC_H = 1296, 2304    # تصویر کمی بزرگ‌تر برای زوم نرم (سبک برای سرور)
@@ -152,12 +158,23 @@ def full_prompt(script: dict, sc: dict) -> str:
     )
 
 
+def _cover(img: Image.Image, tw: int, th: int) -> Image.Image:
+    scale = max(tw / img.width, th / img.height)
+    img = img.resize((int(img.width * scale) + 1, int(img.height * scale) + 1), Image.LANCZOS)
+    left, top = (img.width - tw) // 2, (img.height - th) // 2
+    return img.crop((left, top, left + tw, top + th))
+
+
 def save_cover(raw: bytes, out: Path) -> None:
     img = Image.open(io.BytesIO(raw)).convert("RGB")
-    scale = max(SRC_W / img.width, SRC_H / img.height)
-    img = img.resize((int(img.width * scale) + 1, int(img.height * scale) + 1), Image.LANCZOS)
-    left, top = (img.width - SRC_W) // 2, (img.height - SRC_H) // 2
-    img.crop((left, top, left + SRC_W, top + SRC_H)).save(out, "JPEG", quality=94)
+    if img.width / img.height > 0.7:
+        # تصویر مربعی/افقی: پس‌زمینه‌ی تار + خود تصویر وسط کادر عمودی
+        bg = _cover(img, SRC_W, SRC_H).filter(ImageFilter.GaussianBlur(40))
+        fg = img.resize((SRC_W, int(img.height * SRC_W / img.width)), Image.LANCZOS)
+        bg.paste(fg, (0, (SRC_H - fg.height) // 2))
+        bg.save(out, "JPEG", quality=94)
+    else:
+        _cover(img, SRC_W, SRC_H).save(out, "JPEG", quality=94)
 
 
 def image_gemini(prompt: str) -> bytes:
@@ -179,21 +196,55 @@ def image_pollinations(prompt: str) -> bytes:
         return r.read()
 
 
+def image_cloudflare(prompt: str) -> bytes:
+    if not (CF_ACCOUNT and CF_TOKEN):
+        raise RuntimeError("CF_ACCOUNT_ID / CF_API_TOKEN تنظیم نشده")
+    url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT}/ai/run/@cf/black-forest-labs/flux-1-schnell"
+    base = {"prompt": prompt[:2000], "steps": 6}
+    last = None
+    for extra in ({"width": 768, "height": 1344}, {}):  # اول عمودی، اگه نپذیرفت پیش‌فرض
+        req = Request(
+            url,
+            data=json.dumps({**base, **extra}).encode(),
+            headers={"Authorization": f"Bearer {CF_TOKEN}", "Content-Type": "application/json"},
+        )
+        try:
+            with urlopen(req, timeout=120) as r:
+                data = json.loads(r.read())
+        except HTTPError as e:
+            body = e.read().decode(errors="ignore")[:300]
+            last = RuntimeError(f"Cloudflare HTTP {e.code}: {body}")
+            if e.code in (400, 422) and extra:
+                continue
+            raise last
+        b64 = (data.get("result") or {}).get("image")
+        if not b64:
+            raise RuntimeError(f"Cloudflare تصویری برنگردوند: {str(data)[:200]}")
+        return base64.b64decode(b64)
+    raise last
+
+
+PROVIDERS = {"cloudflare": image_cloudflare, "gemini": image_gemini, "pollinations": image_pollinations}
+
+
 def make_image(prompt: str, out: Path) -> None:
     import time
-    last = None
-    for attempt in range(3):
-        try:
-            save_cover(image_gemini(prompt), out)
-            return
-        except Exception as e:  # noqa: BLE001
-            last = e
-            log.warning("image gemini attempt %s failed: %s", attempt + 1, e)
-            time.sleep(3 * (attempt + 1))
-    try:  # پشتیبان
-        save_cover(image_pollinations(prompt), out)
-    except Exception as e:  # noqa: BLE001
-        raise RuntimeError(f"ساخت تصویر ناموفق بود: {last} | {e}") from e
+    errors = []
+    for name in IMAGE_PROVIDERS:
+        fn = PROVIDERS.get(name)
+        if not fn:
+            continue
+        for attempt in range(2):
+            try:
+                save_cover(fn(prompt), out)
+                return
+            except Exception as e:  # noqa: BLE001
+                log.warning("image %s attempt %s failed: %s", name, attempt + 1, e)
+                errors.append(f"{name}: {str(e)[:150]}")
+                if "429" in str(e) or "402" in str(e) or "403" in str(e):
+                    break  # سقف یا دسترسی؛ تکرار فایده نداره
+                time.sleep(3)
+    raise RuntimeError("ساخت تصویر ناموفق بود | " + " | ".join(errors[-3:]))
 
 
 # ----------------------------------------------------------------- صدا
