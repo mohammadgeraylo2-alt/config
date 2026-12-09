@@ -1,8 +1,8 @@
-aiogram>=3.7,<4
-aiohttp>=3.9
-aiohttp-socks>=0.9
-edge-tts>=6.1.9
+python-telegram-bot==21.6
+google-genai>=1.0.0
+telethon>=1.36
+edge-tts>=6.1.12
 Pillow>=10.0
-arabic-reshaper>=3.0
-python-bidi>=0.4.2
+arabic-reshaper==3.0.0
+python-bidi==0.4.2
 python-dotenv>=1.0
