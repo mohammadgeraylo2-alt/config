@@ -58,9 +58,9 @@ SESSION = os.getenv("TELETHON_SESSION", "").strip()
 VOICE_GAP = float(os.getenv("VOICE_GAP") or 4)
 VOICE_TIMEOUT = int(os.getenv("VOICE_TIMEOUT") or 120)
 ALLOWED = {int(x) for x in re.findall(r"\d+", os.getenv("ALLOWED_USER_IDS", ""))}
-SCENES = int(os.getenv("SCENES") or 6)
-SECS = int(os.getenv("SECS_PER_SCENE") or 5)
-SUBTITLES = os.getenv("SUBTITLES", "1") == "1"
+SCENES = int(os.getenv("SCENES") or 7)
+SECS = int(os.getenv("SECS_PER_SCENE") or 6)
+SUBTITLES = os.getenv("SUBTITLES", "0") == "1"
 FPS = int(os.getenv("FPS") or 30)
 EDGE_VOICE = os.getenv("EDGE_VOICE", "fa-IR-DilaraNeural")
 TEXT_MODEL = os.getenv("TEXT_MODEL", "gemini-2.5-flash")
@@ -91,12 +91,22 @@ TASKS: set = set()
 # ----------------------------------------------------------------- سناریو (Gemini)
 RULES = f"""Return ONLY valid JSON in exactly this format:
 {{"title": "...", "style": "...", "character_sheet": "...", "scenes": [{{"narration": "...", "image_prompt": "..."}}]}}
-Rules:
-- title: short Persian title.
-- style: one English line describing ONE consistent visual style for all images (lighting, mood, color palette, film look).
-- character_sheet: English, detailed FIXED appearance (face, hair, clothes, colors) of every recurring character. It is repeated in every image prompt, so be specific.
-- scenes: exactly {SCENES} scenes. narration is Persian (Farsi), 1-2 short sentences of natural spoken language, about {SECS} seconds when read aloud.
-- image_prompt: English, describes only what is visible in this scene (setting, action, camera angle). No text or captions inside the image.
+
+You are an award-winning short-film writer. Write a gripping STORY with real plot, not a poem or a mood description.
+Story rules:
+- Scene 1 is a strong hook: start in the middle of the action or with an intriguing mystery. No slow introduction.
+- The main character has a clear goal and a concrete obstacle. Tension rises scene by scene.
+- One surprising turning point around scene {max(3, SCENES // 2)}, and a satisfying emotional or twist ending in the last scene.
+- Use concrete events and specific details (names, objects, sounds, places). Avoid vague abstract lines and clichés.
+- Every scene must move the plot forward. Never repeat an idea.
+
+Fields:
+- title: short, catchy Persian title.
+- style: one English line describing ONE consistent cinematic look for all images (lighting, color palette, film look).
+- character_sheet: English, detailed FIXED appearance (face, hair, clothes, colors) of every recurring character. It is repeated in every image prompt.
+- scenes: exactly {SCENES} scenes.
+- narration: Persian (Farsi), natural spoken storytelling voice like a professional narrator, short simple sentences that are easy to read aloud, correct Persian only (no foreign words, no typos), about {SECS} seconds when read aloud.
+- image_prompt: English, a cinematic shot: shot type (wide / close-up / low angle ...), what the character is doing, setting, lighting, mood. Characters must match the character_sheet. No text inside the image.
 """
 
 
@@ -153,8 +163,9 @@ def format_script(s: dict) -> str:
 # ----------------------------------------------------------------- تصویر
 def full_prompt(script: dict, sc: dict) -> str:
     return (
-        f"{script['style']}. Characters: {script['character_sheet']}. Scene: {sc['image_prompt']}. "
-        "Vertical 9:16 composition, no text, no captions, no watermark."
+        f"{sc['image_prompt']}. Characters: {script['character_sheet']}. Style: {script['style']}. "
+        "Cinematic film still, highly detailed, dramatic lighting, shallow depth of field, "
+        "vertical 9:16 composition, no text, no captions, no watermark."
     )
 
 
@@ -200,7 +211,7 @@ def image_cloudflare(prompt: str) -> bytes:
     if not (CF_ACCOUNT and CF_TOKEN):
         raise RuntimeError("CF_ACCOUNT_ID / CF_API_TOKEN تنظیم نشده")
     url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT}/ai/run/@cf/black-forest-labs/flux-1-schnell"
-    base = {"prompt": prompt[:2000], "steps": 6}
+    base = {"prompt": prompt[:2000], "steps": 8}
     last = None
     for extra in ({"width": 768, "height": 1344}, {}):  # اول عمودی، اگه نپذیرفت پیش‌فرض
         req = Request(
@@ -564,3 +575,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    
