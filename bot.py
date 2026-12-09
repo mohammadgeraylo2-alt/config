@@ -65,7 +65,7 @@ TEXT_MODEL = os.getenv("TEXT_MODEL", "gemini-2.5-flash")
 IMAGE_MODEL = os.getenv("IMAGE_MODEL", "gemini-2.5-flash-image")
 
 W, H = 1080, 1920            # خروجی نهایی
-SRC_W, SRC_H = 1620, 2880    # تصویر بزرگ‌تر برای زوم نرم
+SRC_W, SRC_H = 1296, 2304    # تصویر کمی بزرگ‌تر برای زوم نرم (سبک برای سرور)
 JOBS = Path(os.getenv("JOBS_DIR", "/tmp/jobs"))
 JOBS.mkdir(parents=True, exist_ok=True)
 
@@ -284,7 +284,9 @@ async def run(cmd: list) -> str:
     p = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     out, err = await p.communicate()
     if p.returncode:
-        raise RuntimeError(f"{cmd[0]} خطا داد: {err.decode(errors='ignore')[-500:]}")
+        tail = "\n".join(l for l in err.decode(errors="ignore").splitlines() if "frame=" not in l)[-500:]
+        hint = " (احتمالاً کمبود RAM سرور)" if p.returncode in (-9, 137) else ""
+        raise RuntimeError(f"{cmd[0]} کد {p.returncode}{hint}: {tail}")
     return out.decode().strip()
 
 
@@ -306,13 +308,15 @@ def motion(i: int, frames: int) -> str:
 async def render_clip(i: int, img: Path, sub: Path, aud: Path, out: Path) -> None:
     dur = await probe(aud) + 0.5
     frames = max(int(dur * FPS), 1)
-    fc = f"[0:v]{motion(i, frames)}[z];[z][1:v]overlay=0:0:format=auto,format=yuv420p[v]"
+    fc = f"[0:v]format=yuv420p,{motion(i, frames)}[z];[z][1:v]overlay=0:0:format=auto,format=yuv420p[v]"
     tmp = out.with_name(out.stem + ".part.mp4")
     await run([
-        "ffmpeg", "-y", "-i", str(img), "-i", str(sub), "-i", str(aud),
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostats",
+        "-threads", "2", "-filter_threads", "1", "-filter_complex_threads", "1",
+        "-i", str(img), "-i", str(sub), "-i", str(aud),
         "-filter_complex", fc, "-map", "[v]", "-map", "2:a",
         "-af", "apad=pad_dur=0.5", "-t", f"{dur:.2f}", "-r", str(FPS),
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-threads", "2", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-ac", "2", str(tmp),
     ])
     tmp.rename(out)
@@ -508,4 +512,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main
+    ()
