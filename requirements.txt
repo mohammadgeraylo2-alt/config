@@ -3,6 +3,5 @@ google-genai>=1.0.0
 telethon>=1.36
 edge-tts>=6.1.12
 Pillow>=10.0
-arabic-reshaper==3.0.0
-python-bidi==0.4.2
+httpx>=0.27
 python-dotenv>=1.0
