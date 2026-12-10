@@ -682,7 +682,7 @@ class _LoginHandler(BaseHTTPRequestHandler):
         _st["answer"] = v
         _ev.set()
         self._send(
-            "<meta http-equiv='refresh' content='4;url=.'>"
+            f"<meta http-equiv='refresh' content='4;url=.'>"
             "<p>ارسال شد. چند ثانیه صبر کن...</p>"
         )
 
