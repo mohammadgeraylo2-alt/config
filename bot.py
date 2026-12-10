@@ -3,16 +3,24 @@
 
 کلیدها داخل کد نوشته نمی‌شن. توی ریلوی، تب Variables:
   GEMINI_API_KEY = کلید جمینی (اجباری)
-  SESSION_NAME   = اسم نشست روبیکا (پیش‌فرض: session)
+  LOGIN_TOKEN    = یک رمز دلخواه برای صفحه ورود (مثلاً abc12345)
+  SESSION_NAME   = مسیر نشست روبیکا (پیش‌فرض: /data/session)
 اختیاری: GEMINI_MODEL, SITE_BASE, DATA_DIR, MAX_UPLOAD_MB, DELAY_SEC
 """
 import asyncio
+import builtins
+import getpass
+import glob
+import html
 import json
 import os
 import re
+import secrets
 import sqlite3
+import threading
 import time
-from urllib.parse import quote, urljoin
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import parse_qs, quote, urljoin
 
 import httpx
 import requests
@@ -303,7 +311,8 @@ async def download(url, dest, referer, max_mb):
 # ========== بخش ۴: روبیکا ==========
 # هر پیام ربات با این نشانه شروع می‌شه تا خودش پیام خودش رو دوباره پردازش نکنه
 MARK = "🤖 "
-client = Client(name=os.getenv("SESSION_NAME", "session"))
+SESSION = os.getenv("SESSION_NAME", os.path.join(DATA, "session"))
+client = Client(name=SESSION)
 
 
 def _find(obj, key):
@@ -587,7 +596,7 @@ class Ctx:
         await self.say(text)
         fut = asyncio.get_running_loop().create_future()
         PENDING[self.chat] = fut
-      try:
+        try:
             return await asyncio.wait_for(fut, 1800)
         finally:
             PENDING.pop(self.chat, None)
@@ -613,6 +622,84 @@ async def on_message(update):
     asyncio.create_task(safe_handle(Ctx(chat), text))
 
 
+
+# ========== بخش ۷: صفحه ورود (فقط وقتی هنوز لاگین نکردی) ==========
+_st = {"prompt": None, "answer": ""}
+_ev = threading.Event()
+
+
+def _web_input(prompt=""):
+    _st["prompt"] = str(prompt).strip() or "مقدار خواسته‌شده را وارد کن"
+    _ev.clear()
+    _ev.wait()
+    _st["prompt"] = None
+    return _st["answer"]
+
+
+class _LoginHandler(BaseHTTPRequestHandler):
+    token = ""
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, body, code=200):
+        page = (
+            "<html dir='rtl'><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'></head>"
+            "<body style='font-family:sans-serif;font-size:18px;padding:20px'>"
+            + body
+            + "</body></html>"
+        ).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(page)
+
+    def _ok(self):
+        return self.path.split("?")[0].rstrip("/") == "/" + self.token
+
+    def do_GET(self):
+        if not self._ok():
+            return self._send("not found", 404)
+        p = _st["prompt"]
+        if p is None:
+            self._send(
+                "<meta http-equiv='refresh' content='3'>"
+                "<p>صبر کن، در حال اتصال به روبیکا... صفحه خودش تازه می‌شود.</p>"
+            )
+        else:
+            self._send(
+                f"<p>{html.escape(p)}</p><form method='post'>"
+                "<input name='v' autofocus style='font-size:22px;width:90%'><br><br>"
+                "<button style='font-size:22px'>ارسال</button></form>"
+            )
+
+    def do_POST(self):
+        if not self._ok():
+            return self._send("not found", 404)
+        n = int(self.headers.get("Content-Length", 0))
+        v = parse_qs(self.rfile.read(n).decode()).get("v", [""])[0].strip()
+        _st["answer"] = v
+        _ev.set()
+        self._send(
+            "<meta http-equiv='refresh' content='4;url=.'>"
+            "<p>ارسال شد. چند ثانیه صبر کن...</p>"
+        )
+
+
+def start_login_server():
+    token = os.getenv("LOGIN_TOKEN") or secrets.token_urlsafe(8)
+    _LoginHandler.token = token
+    port = int(os.getenv("PORT", "8080"))
+    srv = HTTPServer(("0.0.0.0", port), _LoginHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    builtins.input = _web_input
+    getpass.getpass = lambda prompt="": _web_input(prompt)
+    print(f"LOGIN PAGE: /{token}  (آدرس دامنه ریلوی + همین مسیر)", flush=True)
+
+
+if not glob.glob(SESSION + "*"):
+    start_login_server()
+
 # دستورها رو توی «پیام‌های ذخیره‌شده» اکانت بنویس
-client
-  .run()
+client.run()
