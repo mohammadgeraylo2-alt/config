@@ -1,0 +1,1094 @@
+"""
+ربات سریال روبیکا (نسخه اصلاح‌شده) — همه‌چیز توی یک فایل.
+
+متغیرهای ریلوی (تب Variables):
+  GEMINI_API_KEY = کلید جمینی               (اجباری)
+  BOT_TOKEN      = توکن ربات رسمی روبیکا    (اجباری)
+  LOGIN_TOKEN    = رمز ادمین، ترجیحاً قوی   (اجباری)
+اختیاری:
+  GEMINI_MODEL, SITE_BASE, DATA_DIR (پیش‌فرض /data), SESSION_NAME,
+  SESSION_B64, MAX_UPLOAD_MB, DELAY_SEC, RESET_ADMIN=1
+
+مهم: توی ریلوی حتماً یک Volume با مسیر /data بساز، وگرنه با هر دیپلوی
+نشست روبیکا و دیتابیس پاک می‌شه و باید دوباره لاگین کنی.
+"""
+import asyncio
+import base64
+import builtins
+import getpass
+import json
+import os
+import re
+import sqlite3
+import time
+import traceback
+from urllib.parse import quote, urljoin
+
+import httpx
+import requests
+from bs4 import BeautifulSoup
+from playwright.async_api import async_playwright
+from rubpy import Client
+
+print("ربات سریال در حال بارگذاری", flush=True)
+
+
+# ========== تنظیمات ==========
+def need(name):
+    v = os.getenv(name, "").strip()
+    if not v:
+        raise SystemExit(f"متغیر {name} لازم است")
+    return v
+
+
+KEY = need("GEMINI_API_KEY")
+BOT_TOKEN = need("BOT_TOKEN")
+LOGIN_TOKEN = need("LOGIN_TOKEN")
+
+DATA = os.getenv("DATA_DIR", "/data")
+os.makedirs(DATA, exist_ok=True)
+TMP = os.path.join(DATA, "tmp")
+os.makedirs(TMP, exist_ok=True)
+for _f in os.listdir(TMP):  # فایل‌های نیمه‌کاره‌ی اجرای قبلی
+    try:
+        os.remove(os.path.join(TMP, _f))
+    except Exception:
+        pass
+
+PERSISTENT = os.path.ismount(DATA)
+if not PERSISTENT:
+    print(f"هشدار: {DATA} Volume نیست؛ با هر دیپلوی همه‌چیز پاک می‌شه", flush=True)
+
+BASE = os.getenv("SITE_BASE", "https://hamtamovie.cfd")
+MAX_MB = int(os.getenv("MAX_UPLOAD_MB", "1900"))
+DELAY = int(os.getenv("DELAY_SEC", "20"))
+RETRIES = 2
+UA = (
+    "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
+)
+VIDEO_RE = re.compile(r"\.(mp4|mkv|avi)(\?|$)", re.I)
+
+
+# ========== بخش ۱: دیتابیس ==========
+_c = sqlite3.connect(os.path.join(DATA, "bot.db"), check_same_thread=False)
+_c.execute("CREATE TABLE IF NOT EXISTS channels(series TEXT PRIMARY KEY, guid TEXT)")
+_c.execute(
+    "CREATE TABLE IF NOT EXISTS done(series TEXT, season INT, quality INT, "
+    "number INT, PRIMARY KEY(series, season, quality, number))"
+)
+_c.execute("CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT)")
+_c.commit()
+
+
+def get_admin():
+    r = _c.execute("SELECT v FROM settings WHERE k='admin'").fetchone()
+    return r[0] if r else None
+
+
+def set_admin(chat):
+    _c.execute("INSERT OR REPLACE INTO settings VALUES('admin',?)", (chat,))
+    _c.commit()
+
+
+def get_channel(key):
+    r = _c.execute("SELECT guid FROM channels WHERE series=?", (key,)).fetchone()
+    return r[0] if r else None
+
+
+def set_channel(key, guid):
+    _c.execute("INSERT OR REPLACE INTO channels VALUES(?,?)", (key, guid))
+    _c.commit()
+
+
+def is_done(key, season, quality, number):
+    r = _c.execute(
+        "SELECT 1 FROM done WHERE series=? AND season=? AND quality=? AND number=?",
+        (key, season, quality, number),
+    ).fetchone()
+    return bool(r)
+
+
+def mark_done(key, season, quality, number):
+    _c.execute("INSERT OR IGNORE INTO done VALUES(?,?,?,?)", (key, season, quality, number))
+    _c.commit()
+
+
+# ========== بخش ۲: جمینی ==========
+MODEL = {"name": os.getenv("GEMINI_MODEL", "")}
+API = "https://generativelanguage.googleapis.com/v1beta"
+G_HEADERS = {"x-goog-api-key": KEY}  # کلید توی URL نمی‌ره تا توی خطاها لو نره
+FA = "۰۱۲۳۴۵۶۷۸۹"
+
+
+def fa2en(s):
+    return "".join(str(FA.index(c)) if c in FA else c for c in str(s))
+
+
+def to_int(x):
+    m = re.search(r"\d+", fa2en(x if x is not None else ""))
+    return int(m.group()) if m else None
+
+
+def clean_quals(qs):
+    out = []
+    for q in qs or []:
+        n = to_int(q)
+        if n in (480, 720, 1080) and n not in out:
+            out.append(n)
+    return out
+
+
+def local_quals(text):
+    return clean_quals(re.findall(r"\d{3,4}", fa2en(text)))
+
+
+def quick_intent(text):
+    """دستورهای ساده بدون جمینی و فوری تشخیص داده می‌شن."""
+    t = fa2en(text).strip().lower()
+    if t in ("توقف", "stop", "/stop", "بایست", "استپ"):
+        return "stop"
+    if t in ("status", "/status") or ("وضعیت" in t and len(t) < 15):
+        return "status"
+    if t in ("سلام", "hi", "hello", "درود", "/start", "start"):
+        return "hello"
+    return None
+
+
+def _pick_model():
+    r = requests.get(f"{API}/models", headers=G_HEADERS, params={"pageSize": 200}, timeout=60)
+    if r.status_code != 200:
+        raise RuntimeError(f"لیست مدل‌ها گرفته نشد ({r.status_code}): {r.text[:200]}")
+    names = []
+    for m in r.json().get("models", []):
+        n = m["name"].split("/")[-1]
+        if "generateContent" not in m.get("supportedGenerationMethods", []):
+            continue
+        if "flash" not in n or any(
+            x in n for x in ("lite", "image", "tts", "live", "audio", "preview", "exp", "thinking", "robotics")
+        ):
+            continue
+        names.append(n)
+    if not names:
+        raise RuntimeError("هیچ مدل مناسبی برای این کلید پیدا نشد")
+    if "gemini-flash-latest" in names:
+        return "gemini-flash-latest"
+    return sorted(names)[-1]
+
+
+THINK = {"off": True}  # خاموش کردن «فکر کردن» مدل تا جواب خیلی سریع‌تر بیاد
+
+
+def _ask_json(prompt):
+    last = None
+    for attempt in range(4):
+        try:
+            cfg = {"responseMimeType": "application/json", "temperature": 0}
+            if THINK["off"]:
+                cfg["thinkingConfig"] = {"thinkingBudget": 0}
+            body = {"contents": [{"parts": [{"text": prompt}]}], "generationConfig": cfg}
+            if not MODEL["name"]:
+                MODEL["name"] = _pick_model()
+            r = requests.post(
+                f"{API}/models/{MODEL['name']}:generateContent",
+                headers=G_HEADERS,
+                json=body,
+                timeout=120,
+            )
+            if r.status_code == 404:
+                MODEL["name"] = ""  # دفعه بعد دوباره مدل رو پیدا می‌کنه
+                raise RuntimeError(f"مدل پیدا نشد: {r.text[:150]}")
+            if r.status_code == 400 and THINK["off"] and "thinking" in r.text.lower():
+                THINK["off"] = False  # این مدل از این تنظیم پشتیبانی نمی‌کنه
+                raise RuntimeError("thinking config unsupported")
+            if r.status_code in (429, 500, 502, 503, 504):
+                time.sleep(5 * (attempt + 1))
+                raise RuntimeError(f"کد {r.status_code}: {r.text[:150]}")
+            if r.status_code != 200:
+                raise RuntimeError(f"کد {r.status_code}: {r.text[:200]}")
+            text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+            text = re.sub(r"^```(?:json)?|```$", "", text.strip()).strip()
+            return json.loads(text)
+        except Exception as e:  # noqa
+            last = e
+            time.sleep(1)
+    raise RuntimeError(f"خطای جمینی: {last}")
+
+
+async def ask_json(prompt):
+    return await asyncio.to_thread(_ask_json, prompt)
+
+
+async def ask_dict(prompt):
+    r = await ask_json(prompt)
+    if isinstance(r, list):
+        r = r[0] if r and isinstance(r[0], dict) else {}
+    return r if isinstance(r, dict) else {}
+
+
+async def parse_command(text):
+    p = (
+        "You parse Persian chat commands for a bot that downloads TV series "
+        "and uploads them to Rubika channels. Return JSON only: "
+        '{"intent":"upload"|"status"|"stop"|"other",'
+        '"series":[series names only, cleaned, without words like سریال or دانلود],'
+        '"qualities":[integers, only from 480,720,1080, empty if not mentioned],'
+        '"reply":"short Persian reply if intent is other, else empty"}\n'
+        f"Message: {text}"
+    )
+    r = await ask_dict(p)
+    series = [str(s).strip() for s in (r.get("series") or []) if str(s).strip()]
+    return {
+        "intent": r.get("intent"),
+        "series": series,
+        "qualities": clean_quals(r.get("qualities")),
+        "reply": str(r.get("reply") or ""),
+    }
+
+
+async def parse_quality(text):
+    q = local_quals(text)
+    if q:
+        return {"qualities": q, "skip": False}
+    if text.strip().lower() in ("رد کن", "رد", "skip", "لغو", "هیچکدوم", "نمی‌خوام", "نمیخوام"):
+        return {"qualities": [], "skip": True}
+    p = (
+        "Extract the requested video qualities from this Persian message. "
+        'Return JSON only: {"qualities":[integers from 480,720,1080], '
+        '"skip":true if the user wants to skip or cancel}\n'
+        f"Message: {text}"
+    )
+    r = await ask_dict(p)
+    return {"qualities": clean_quals(r.get("qualities")), "skip": bool(r.get("skip"))}
+
+
+YES = {"بله", "بلی", "آره", "اره", "اوکی", "ok", "okay", "yes", "y", "تایید", "تأیید", "باشه", "اجرا", "شروع"}
+NO = {"نه", "خیر", "no", "n", "لغو", "کنسل", "cancel"}
+
+
+async def is_yes(text):
+    t = text.strip().lower()
+    if t in YES:
+        return True
+    if t in NO:
+        return False
+    p = (
+        'Is this Persian message agreeing (yes) or refusing (no)? Return JSON only: '
+        '{"answer":"yes"|"no"|"unclear"}\n'
+        f"Message: {text}"
+    )
+    r = await ask_dict(p)
+    return r.get("answer") == "yes"
+
+
+async def parse_search(page_html, wanted):
+    p = (
+        "This is a search results page of a Persian movie download site. "
+        f"The user wants the TV series: {wanted}. Return JSON only: "
+        '{"results":[{"title":"clean series name","url":"absolute or relative url of the series page",'
+        '"is_series":true/false,"year":"if shown"}]}. Keep page order.\n\n'
+        f"{page_html}"
+    )
+    r = await ask_json(p)
+    if isinstance(r, dict):
+        r = r.get("results", [])
+    return [x for x in (r if isinstance(r, list) else []) if isinstance(x, dict) and x.get("url")]
+
+
+async def choose(wanted, results):
+    p = (
+        f"The user wants the TV series named: {wanted}. Candidates:\n"
+        f"{json.dumps(results, ensure_ascii=False)}\n"
+        "If exactly one candidate is clearly the right series (a series, not a movie, "
+        "not a different sequel or season page), return its zero-based index. "
+        'If unsure or several fit, return null. JSON only: {"index": int|null}'
+    )
+    r = await ask_dict(p)
+    i = r.get("index")
+    return i if isinstance(i, int) and 0 <= i < len(results) else None
+
+
+async def parse_series_page(page_html):
+    p = (
+        "This is the page of a TV series on a Persian download site. Convert Persian "
+        "digits to English digits. Return JSON only: "
+        '{"title":"clean series name only, no words like دانلود/سریال/رایگان",'
+        '"poster_url":"absolute image url or empty",'
+        '"groups":[{"season":int,"quality":int (480/720/1080),"episodes":'
+        '[{"number":int,"url":"link of the download button of that episode"}]}]}. '
+        "Each season+quality block in the free download links section is one group. "
+        "Ignore the trailer. Do not invent links; use only hrefs present.\n\n"
+        f"{page_html}"
+    )
+    return await ask_dict(p)
+
+
+async def find_download_link(page_html):
+    p = (
+        "This page is a countdown/wait page that ends with a direct video download link. "
+        'Find the real direct file link (not ads). JSON only: {"url":"..." or ""}\n\n'
+        f"{page_html}"
+    )
+    r = await ask_dict(p)
+    return str(r.get("url") or "")
+
+
+def clean_groups(groups, base_url):
+    """خروجی جمینی رو تمیز می‌کنه: عددها int، لینک‌ها مطلق، گروه‌های تکراری ادغام."""
+    merged = {}
+    for g in groups or []:
+        if not isinstance(g, dict):
+            continue
+        s, q = to_int(g.get("season")), to_int(g.get("quality"))
+        if s is None or q not in (480, 720, 1080):
+            continue
+        for e in g.get("episodes") or []:
+            if not isinstance(e, dict):
+                continue
+            n, u = to_int(e.get("number")), e.get("url")
+            if n is None or not u:
+                continue
+            merged.setdefault((s, q), []).append({"number": n, "url": urljoin(base_url, str(u))})
+    return [{"season": s, "quality": q, "episodes": eps} for (s, q), eps in merged.items()]
+
+
+# ========== بخش ۳: خواندن سایت و دانلود ==========
+def strip_html(page_html, limit=70000):
+    soup = BeautifulSoup(page_html, "html.parser")
+    for t in soup(["script", "style", "svg", "noscript", "iframe", "head"]):
+        t.decompose()
+    keep = ("href", "src", "data-src", "class", "id")
+    for tag in soup.find_all(True):
+        tag.attrs = {k: v for k, v in tag.attrs.items() if k in keep}
+    return str(soup)[:limit]
+
+
+class Site:
+    async def start(self):
+        self.pw = await async_playwright().start()
+        await self._launch()
+
+    async def _launch(self):
+        self.browser = await self.pw.chromium.launch(
+            headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"]
+        )
+        self.ctx = await self.browser.new_context(user_agent=UA, locale="fa-IR")
+
+    async def ensure(self):
+        """اگه مرورگر وسط کار مرده بود، دوباره بالا میاره."""
+        if not self.browser.is_connected():
+            print("مرورگر قطع شده بود، دوباره باز می‌شه", flush=True)
+            try:
+                await self.browser.close()
+            except Exception:
+                pass
+            await self._launch()
+
+    async def close(self):
+        try:
+            await self.browser.close()
+        except Exception:
+            pass
+        try:
+            await self.pw.stop()
+        except Exception:
+            pass
+
+    async def _html(self, url):
+        await self.ensure()
+        page = await self.ctx.new_page()
+        try:
+            await page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            try:
+                await page.wait_for_load_state("networkidle", timeout=15000)
+            except Exception:
+                pass
+            return strip_html(await page.content())
+        finally:
+            await page.close()
+
+    async def search(self, name):
+        page_html = await self._html(f"{BASE}/?s={quote(name)}")
+        res = await parse_search(page_html, name)
+        out = []
+        for r in res:
+            if r.get("is_series") is False:
+                continue
+            r["url"] = urljoin(BASE, str(r["url"]))
+            r["title"] = str(r.get("title") or name)
+            out.append(r)
+        return out
+
+    async def series_page(self, url):
+        page_html = await self._html(url)
+        info = await parse_series_page(page_html)
+        info["groups"] = clean_groups(info.get("groups"), url)
+        return info
+
+    async def direct_link(self, ep_url):
+        await self.ensure()
+        page = await self.ctx.new_page()
+        page.on("popup", lambda p: asyncio.create_task(p.close()))
+        found = {}
+        page.on("download", lambda d: found.setdefault("u", d.url))
+        try:
+            await page.goto(ep_url, wait_until="domcontentloaded", timeout=60000)
+            start = time.time()
+            last_click = 0.0
+            clicks = 0
+            llm_tried = False
+            while time.time() - start < 100:
+                if found.get("u"):
+                    return found["u"]
+                hrefs = await page.eval_on_selector_all("a[href]", "els => els.map(e => e.href)")
+                vids = [h for h in hrefs if VIDEO_RE.search(h)]
+                if vids:
+                    return vids[0]
+                t = time.time() - start
+                if t > 8 and clicks < 8 and time.time() - last_click >= 6:
+                    last_click = time.time()
+                    try:
+                        btn = page.locator("text=Download").first
+                        if await btn.is_visible():
+                            clicks += 1
+                            await btn.click(timeout=3000)
+                    except Exception:
+                        pass
+                if t > 45 and not llm_tried:
+                    llm_tried = True
+                    u = await find_download_link(strip_html(await page.content()))
+                    if u:
+                        return urljoin(ep_url, u)
+                await asyncio.sleep(1)
+            raise RuntimeError("لینک مستقیم پیدا نشد")
+        finally:
+            await page.close()
+
+
+async def download(url, dest, referer, max_mb, on_progress=None):
+    if not str(url).lower().startswith(("http://", "https://")):
+        raise RuntimeError("لینک دانلود معتبر نیست")
+    headers = {"User-Agent": UA, "Referer": referer}
+    got, total = 0, 0
+    last_report = 0.0
+    async with httpx.AsyncClient(
+        follow_redirects=True, timeout=httpx.Timeout(60, read=180), headers=headers
+    ) as c:
+        async with c.stream("GET", url) as r:
+            r.raise_for_status()
+            if "text/html" in r.headers.get("content-type", ""):
+                raise RuntimeError("لینک، فایل نیست")
+            total = int(r.headers.get("content-length", 0) or 0)
+            if total and total > max_mb * 1024 * 1024:
+                raise RuntimeError(f"حجم فایل بیشتر از {max_mb} مگابایت است")
+            with open(dest, "wb") as f:
+                async for chunk in r.aiter_bytes(1 << 20):
+                    f.write(chunk)
+                    got += len(chunk)
+                    if got > max_mb * 1024 * 1024:
+                        raise RuntimeError(f"حجم فایل بیشتر از {max_mb} مگابایت است")
+                    if on_progress and time.time() - last_report >= 5:
+                        last_report = time.time()
+                        await on_progress(got, total)
+    if total and got < total:
+        raise RuntimeError("دانلود ناقص ماند")
+    if got < 5 * 1024 * 1024:
+        raise RuntimeError("فایل خیلی کوچک است، احتمالاً خراب است")
+    return got
+
+
+# ========== بخش ۴: روبیکا (حساب شخصی) ==========
+SESSION = os.getenv("SESSION_NAME", os.path.join(DATA, "session"))
+
+# اگه نشست رو جای دیگه ساخته باشی؛ فقط وقتی فایل نشست وجود نداره بازسازی می‌شه
+if os.getenv("SESSION_B64") and not os.path.exists(SESSION + ".rbs"):
+    with open(SESSION + ".rbs", "wb") as _f:
+        _f.write(base64.b64decode(os.environ["SESSION_B64"]))
+client = Client(name=SESSION)
+STATE = {"rubika": False}
+
+
+def _find(obj, key):
+    if hasattr(obj, "to_dict"):
+        obj = obj.to_dict()
+    if isinstance(obj, dict):
+        if key in obj:
+            return obj[key]
+        for v in obj.values():
+            r = _find(v, key)
+            if r:
+                return r
+    elif isinstance(obj, list):
+        for v in obj:
+            r = _find(v, key)
+            if r:
+                return r
+    return None
+
+
+async def create_channel(title, description=""):
+    # اگه اسم تابع/پارامترها توی نسخه rubpy تو فرق داشت، فقط همین‌جا رو عوض کن
+    try:
+        res = await client.add_channel(title=title, description=description)
+    except TypeError:
+        res = await client.add_channel(title, description, [])
+    guid = _find(res, "channel_guid")
+    if not guid:
+        raise RuntimeError("ساخت کانال انجام نشد یا شناسه برنگشت")
+    return guid
+
+
+async def _send_file(chat, path, caption, names):
+    for n in names:
+        fn = getattr(client, n, None)
+        if not fn:
+            continue
+        try:
+            return await asyncio.wait_for(fn(chat, path, caption=caption), 7200)
+        except TypeError:
+            continue
+    return await asyncio.wait_for(client.send_message(chat, caption, file_inline=path), 7200)
+
+
+async def send_video(chat, path, caption):
+    await _send_file(chat, path, caption, ["send_video", "send_document"])
+
+
+async def send_photo(chat, path, caption=""):
+    await _send_file(chat, path, caption, ["send_photo", "send_document"])
+
+
+# ========== بخش ۵: منطق اصلی ==========
+STATUS = {"text": "کاری در حال انجام نیست"}
+STOP = {"flag": False}
+BUSY = {"on": False}
+WORK = asyncio.Lock()
+
+
+def _num(text, n):
+    m = re.search(r"\d+", fa2en(text))
+    if not m:
+        return None
+    i = int(m.group()) - 1
+    return i if 0 <= i < n else None
+
+
+async def prepare(site, ctx, name, quals):
+    """سریال رو پیدا می‌کنه و برنامه دانلود رو می‌سازه. هر جا مطمئن نبود می‌پرسه."""
+    await ctx.status(f"🔎 در حال جستجوی «{name}» توی سایت…")
+    results = (await site.search(name))[:8]
+    if not results:
+        await ctx.say(f"«{name}» توی سایت پیدا نشد.")
+        return None
+    await ctx.status(f"🤖 {len(results)} نتیجه پیدا شد؛ در حال انتخاب نتیجه‌ی درست…")
+    idx = await choose(name, results)
+    if idx is None:
+        lines = "\n".join(f"{i + 1}. {r['title']}" for i, r in enumerate(results))
+        ans = await ctx.ask(
+            f"برای «{name}» چند نتیجه پیدا شد. شماره درست رو بفرست، یا بنویس هیچکدوم:\n{lines}"
+        )
+        idx = _num(ans, len(results))
+        if idx is None:
+            await ctx.say(f"«{name}» رد شد.")
+            return None
+
+    series_url = results[idx]["url"]
+    await ctx.status(f"📖 در حال خواندن صفحه‌ی «{results[idx]['title']}» (فصل‌ها و قسمت‌ها)…")
+    info = await site.series_page(series_url)
+    title = str(info.get("title") or results[idx]["title"]).strip()
+    groups = info.get("groups", [])
+    if not groups:
+        await ctx.say(f"برای «{title}» لینک دانلود پیدا نشد.")
+        return None
+
+    seasons = sorted({g["season"] for g in groups})
+    jobs, taken = [], set()
+    for s in seasons:
+        avail = {g["quality"]: g for g in groups if g["season"] == s}
+        for q in list(quals):
+            if q in avail:
+                g = avail[q]
+            else:
+                have = "، ".join(f"{k}p" for k in sorted(avail))
+                ans = await ctx.ask(
+                    f"«{title}» فصل {s}: کیفیت {q}p نیست. موجود: {have}. "
+                    "کدوم رو بذارم؟ (یا بنویس رد کن)"
+                )
+                r = await parse_quality(ans)
+                alt = [x for x in r["qualities"] if x in avail]
+                if r["skip"] or not alt:
+                    continue
+                q = alt[0]
+                g = avail[q]
+            if (s, q) in taken:
+                continue
+            taken.add((s, q))
+            eps, seen = [], set()
+            for e in sorted(g["episodes"], key=lambda e: e["number"]):
+                if e["number"] not in seen:
+                    seen.add(e["number"])
+                    eps.append(e)
+            nums = [e["number"] for e in eps]
+            gaps = [n for n in range(1, max(nums) + 1) if n not in seen] if nums else []
+            if gaps:
+                await ctx.say(f"هشدار: «{title}» فصل {s} این قسمت‌ها توی سایت نیست: {gaps}")
+            jobs.append({"season": s, "quality": q, "episodes": eps})
+    if not jobs:
+        return None
+    return {
+        "name": name,
+        "title": title,
+        "key": series_url,  # کلید ثابت برای دیتابیس (اسم ممکنه هر بار کمی فرق کنه)
+        "poster": info.get("poster_url"),
+        "jobs": jobs,
+    }
+
+
+def summary(plans):
+    out = []
+    for p in plans:
+        for j in p["jobs"]:
+            out.append(f"• {p['title']} | فصل {j['season']} | {j['quality']}p | {len(j['episodes'])} قسمت")
+    return "\n".join(out)
+
+
+async def _poster(url, path):
+    async with httpx.AsyncClient(follow_redirects=True, timeout=60) as c:
+        r = await c.get(url)
+        r.raise_for_status()
+        with open(path, "wb") as f:
+            f.write(r.content)
+
+
+async def make_channel(ctx, plan):
+    guid = get_channel(plan["key"])
+    if guid:
+        await ctx.say(f"📢 کانال «{plan['title']}» از قبل ساخته شده بود؛ همون رو ادامه می‌دم.")
+        return guid
+    await ctx.status(f"📢 در حال ساخت کانال «{plan['title']}»…")
+    guid = await create_channel(plan["title"], f"سریال {plan['title']}")
+    set_channel(plan["key"], guid)
+    await ctx.say(f"✅ کانال «{plan['title']}» ساخته شد.")
+    if plan.get("poster"):
+        path = os.path.join(TMP, "poster.jpg")
+        try:
+            await ctx.status("🖼 در حال گذاشتن کاور کانال…")
+            await _poster(plan["poster"], path)
+            await send_photo(guid, path, plan["title"])
+        except Exception as e:  # کاور اجباری نیست
+            await ctx.say(f"کاور «{plan['title']}» گذاشته نشد: {e}")
+        finally:
+            if os.path.exists(path):
+                os.remove(path)
+    return guid
+
+
+def _fmt_dur(sec):
+    m, sc = divmod(int(sec), 60)
+    return f"{m} دقیقه و {sc} ثانیه" if m else f"{sc} ثانیه"
+
+
+async def _beat(ctx, base, every=30):
+    """وقتی کاری طولانیه (مثل آپلود)، هر چند ثانیه نشون می‌ده هنوز زنده‌ست."""
+    t0 = time.time()
+    while True:
+        await asyncio.sleep(every)
+        await ctx.status(f"{base}\n⏱ {_fmt_dur(time.time() - t0)} گذشته، هنوز در حال انجامه…", progress=True)
+
+
+async def run_plan(site, ctx, plan, guid):
+    title, key = plan["title"], plan["key"]
+    todo = [
+        (j["season"], j["quality"], e)
+        for j in plan["jobs"]
+        for e in j["episodes"]
+        if not is_done(key, j["season"], j["quality"], e["number"])
+    ]
+    total = len(todo)
+    skipped = sum(len(j["episodes"]) for j in plan["jobs"]) - total
+    if skipped:
+        await ctx.say(f"ℹ️ «{title}»: {skipped} قسمت قبلاً آپلود شده بود، رد می‌شم.")
+    ok, failed = 0, []
+    for i, (s, q, e) in enumerate(todo, 1):
+        if STOP["flag"]:
+            await ctx.say("⛔ متوقف شد. دفعه بعد از همین‌جا ادامه می‌دم.")
+            return False
+        n = e["number"]
+        head = f"[{i}/{total}] {title} | فصل {s} | قسمت {n} | {q}p"
+        path = os.path.join(TMP, "current.mp4")
+        done, err = False, ""
+        for attempt in range(RETRIES + 1):
+            try:
+                await ctx.status(
+                    f"{head}\n🔗 در حال پیدا کردن لینک دانلود (تلاش {attempt + 1} از {RETRIES + 1})؛ "
+                    "ممکنه تا ۲ دقیقه طول بکشه"
+                )
+                link = await site.direct_link(e["url"])
+
+                async def prog(got, tot, head=head):
+                    mb = got / 1048576
+                    if tot:
+                        await ctx.status(
+                            f"{head}\n⬇️ در حال دانلود: {got * 100 // tot}٪ ({mb:.0f} از {tot / 1048576:.0f} مگابایت)",
+                            progress=True,
+                        )
+                    else:
+                        await ctx.status(f"{head}\n⬇️ در حال دانلود: {mb:.0f} مگابایت", progress=True)
+
+                await ctx.status(f"{head}\n⬇️ لینک پیدا شد، دانلود شروع شد…")
+                size = await download(link, path, e["url"], MAX_MB, prog)
+                base = f"{head}\n⬆️ در حال آپلود توی روبیکا ({size / 1048576:.0f} مگابایت)"
+                await ctx.status(base)
+                beat = asyncio.create_task(_beat(ctx, base))
+                try:
+                    cap = f"{title}\nفصل {s} - قسمت {n}\nکیفیت {q}p"
+                    await send_video(guid, path, cap)
+                finally:
+                    beat.cancel()
+                mark_done(key, s, q, n)
+                done = True
+                break
+            except Exception as ex:
+                err = str(ex) or ex.__class__.__name__
+                print(f"خطا در {head} (تلاش {attempt + 1}): {err}", flush=True)
+                if attempt < RETRIES:
+                    await ctx.say(f"⚠️ {head}\nخطا: {err}\n🔁 تلاش مجدد ({attempt + 2} از {RETRIES + 1}) تا ۱۰ ثانیه دیگه…")
+            finally:
+                if os.path.exists(path):
+                    os.remove(path)
+            if not done:
+                await asyncio.sleep(10)
+        if done:
+            ok += 1
+            await ctx.say(f"✅ {head}\nآپلود شد.")
+        else:
+            failed.append(f"فصل {s} قسمت {n}: {err}")
+            await ctx.say(f"❌ {head}\nبعد از {RETRIES + 1} تلاش نشد: {err}")
+        if i < total and not STOP["flag"]:
+            await ctx.status(f"⏳ {DELAY} ثانیه استراحت قبل از قسمت بعدی (برای جلوگیری از محدودیت روبیکا)…")
+            await asyncio.sleep(DELAY)
+    msg = f"🏁 «{title}» تموم شد. آپلود موفق: {ok}"
+    if failed:
+        msg += "\nناموفق:\n" + "\n".join(failed)
+    await ctx.say(msg)
+    return True
+
+
+async def handle_request(ctx, text):
+    qi = quick_intent(text)
+    if qi == "hello":
+        return await ctx.say("سلام! بنویس مثلاً: سریال یاغی رو با کیفیت ۷۲۰ بذار")
+    if qi == "status":
+        return await ctx.say(STATUS["text"])
+    if qi == "stop":
+        if BUSY["on"]:
+            STOP["flag"] = True
+            return await ctx.say("⛔ بعد از قسمت فعلی متوقف می‌شم.")
+        return await ctx.say("الان کاری در حال انجام نیست.")
+
+    parse_task = asyncio.create_task(parse_command(text))
+    done, _ = await asyncio.wait({parse_task}, timeout=4)
+    if not done:
+        await ctx.say("⏳ دریافت شد، در حال بررسی پیامت…")
+    cmd = await parse_task
+    intent = cmd["intent"]
+    if intent == "status":
+        return await ctx.say(STATUS["text"])
+    if intent == "stop":
+        if BUSY["on"]:
+            STOP["flag"] = True
+            return await ctx.say("⛔ بعد از قسمت فعلی متوقف می‌شم.")
+        return await ctx.say("الان کاری در حال انجام نیست.")
+    if intent != "upload":
+        return await ctx.say(
+            cmd["reply"] or "متوجه نشدم. مثلاً بنویس: سریال یاغی و مانکن رو با کیفیت ۷۲۰ بذار"
+        )
+    if not STATE["rubika"]:
+        return await ctx.say("❌ حساب روبیکا وصل نیست. لاگ ریلوی رو چک کن و ربات رو ری‌استارت کن.")
+    if BUSY["on"]:
+        return await ctx.say("یک کار در حال انجامه. «وضعیت» یا «توقف» رو بنویس.")
+    BUSY["on"] = True
+    try:
+        cmd["qualities"] = cmd["qualities"] or local_quals(text)
+        await run_upload(ctx, cmd)
+    finally:
+        BUSY["on"] = False
+        STATUS["text"] = "کاری در حال انجام نیست"
+
+
+async def run_upload(ctx, cmd):
+    names = cmd["series"]
+    if not names:
+        ans = await ctx.ask("کدوم سریال‌ها رو بذارم؟")
+        await ctx.status("🤖 در حال فهمیدن اسم سریال‌ها…")
+        names = (await parse_command(f"سریال {ans}"))["series"]
+        if not names:
+            return await ctx.say("اسم سریالی پیدا نکردم، لغو شد.")
+    quals = cmd["qualities"]
+    if not quals:
+        ans = await ctx.ask("با چه کیفیتی؟ (۴۸۰، ۷۲۰ یا ۱۰۸۰ — می‌تونی چند تا بگی)")
+        quals = (await parse_quality(ans))["qualities"]
+        if not quals:
+            return await ctx.say("کیفیتی مشخص نشد، لغو شد.")
+
+    await ctx.say(
+        "✅ درخواست دریافت شد\n"
+        f"• سریال: {'، '.join(names)}\n"
+        f"• کیفیت: {'، '.join(f'{q}p' for q in quals)}"
+    )
+    await ctx.status("🌐 در حال باز کردن مرورگر…")
+    site = Site()
+    await site.start()
+    try:
+        plans = []
+        for n in names:
+            p = await prepare(site, ctx, n, quals)
+            if p:
+                plans.append(p)
+        if not plans:
+            return await ctx.say("چیزی برای انجام نموند.")
+
+        ans = await ctx.ask("این‌ها رو انجام بدم؟\n" + summary(plans) + "\nتایید می‌کنی؟")
+        if not await is_yes(ans):
+            return await ctx.say("لغو شد.")
+        await ctx.say("👍 تایید شد. شروع می‌کنم.")
+
+        guids = {}
+        for p in plans:
+            guids[p["key"]] = await make_channel(ctx, p)
+            await asyncio.sleep(DELAY)
+        await ctx.say("📢 کانال‌ها آماده‌ست. دانلود و آپلود شروع شد.")
+
+        finished = True
+        async with WORK:
+            STOP["flag"] = False
+            for p in plans:
+                if not await run_plan(site, ctx, p, guids[p["key"]]):
+                    finished = False
+                    break
+        if finished:
+            await ctx.say("🎉 همه کارها تموم شد.")
+    finally:
+        await site.close()
+
+
+# ========== بخش ۶: ربات رسمی (دریافت دستور و گرفتن کد ورود) ==========
+PENDING = {}  # chat -> future منتظر جواب کاربر
+TASKS = set()  # نگه‌داری تسک‌ها تا جمع‌آوری زباله حذفشون نکنه
+_bot = {"offset": None, "chat": None}
+
+
+def _bot_api(method, **data):
+    r = requests.post(f"https://botapi.rubika.ir/v3/{BOT_TOKEN}/{method}", json=data, timeout=40)
+    r.raise_for_status()
+    return r.json().get("data", {})
+
+
+def _bot_updates():
+    data = {"limit": 20}
+    if _bot["offset"]:
+        data["offset_id"] = _bot["offset"]
+    d = _bot_api("getUpdates", **data)
+    if d.get("next_offset_id"):
+        _bot["offset"] = d["next_offset_id"]
+    out = []
+    for u in d.get("updates", []):
+        m = u.get("new_message") or {}
+        if u.get("type") == "NewMessage" and m.get("text"):
+            out.append((u.get("chat_id"), m["text"].strip()))
+    return out
+
+
+def _drain():
+    """پیام‌های قدیمی صف رو دور می‌ریزه."""
+    for _ in range(10):
+        try:
+            if not _bot_updates():
+                break
+        except Exception:
+            break
+
+
+def _bot_wait(chat=None, secret=None):
+    while True:
+        try:
+            for c, t in _bot_updates():
+                if secret is not None:
+                    if t == secret:
+                        return c
+                elif c == chat:
+                    return t
+        except Exception as e:
+            print("bot api error:", e, flush=True)
+        time.sleep(2)
+
+
+def _bot_input(prompt=""):
+    """جایگزین input(): سؤال کتابخانه (شماره/کد) رو از طریق ربات رسمی می‌پرسه."""
+    if not _bot["chat"]:
+        _bot["chat"] = get_admin()
+    if not _bot["chat"]:
+        _drain()
+        print("منتظر پیام رمز در ربات رسمی هستم", flush=True)
+        _bot["chat"] = _bot_wait(secret=LOGIN_TOKEN)
+        set_admin(_bot["chat"])
+    else:
+        _drain()
+    _bot_api(
+        "sendMessage",
+        chat_id=_bot["chat"],
+        text=(
+            f"روبیکا این رو می‌خواد: {str(prompt).strip()}\n"
+            "جوابش رو همین‌جا بفرست. اگه کد تأیید است، بین رقم‌ها خط تیره بذار "
+            "(مثلاً 1-2-3-4-5) تا روبیکا نبندتش."
+        ),
+    )
+    ans = _bot_wait(chat=_bot["chat"])
+    tr = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+    digits = re.sub(r"\D", "", ans.translate(tr))
+    p = str(prompt).lower()
+    if ans != digits and len(digits) in (5, 6) and "phone" not in p and "correct" not in p:
+        return digits
+    return ans
+
+
+builtins.input = _bot_input
+getpass.getpass = lambda prompt="": _bot_input(prompt)
+
+
+class Live:
+    """یک پیام وضعیت که مدام ویرایش می‌شه (اگه ویرایش ممکن نبود، پیام جدید می‌فرسته)."""
+
+    def __init__(self, ctx):
+        self.ctx = ctx
+        self.mid = None
+        self.last = ""
+        self.t = 0.0
+        self.can_edit = True
+
+    async def set(self, text, progress=False):
+        text = str(text)[:3500]
+        STATUS["text"] = text
+        if text == self.last:
+            return
+        gap = 5 if self.can_edit else 60
+        if progress and time.time() - self.t < gap:
+            return
+        self.last, self.t = text, time.time()
+        chat = self.ctx.chat
+        try:
+            if self.mid and self.can_edit:
+                try:
+                    await asyncio.to_thread(
+                        _bot_api, "editMessageText", chat_id=chat, message_id=self.mid, text=text
+                    )
+                    return
+                except Exception as e:
+                    print("ویرایش پیام ناموفق:", repr(e), flush=True)
+                    self.can_edit = False
+            d = await asyncio.to_thread(_bot_api, "sendMessage", chat_id=chat, text=text)
+            self.mid = d.get("message_id")
+            if not self.mid:
+                self.can_edit = False
+        except Exception as e:
+            print("ارسال وضعیت ناموفق:", repr(e), flush=True)
+
+
+class Ctx:
+    def __init__(self, chat):
+        self.chat = chat
+        self.live = Live(self)
+
+    async def say(self, text):
+        text = str(text)
+        for i in range(0, max(len(text), 1), 3500):
+            try:
+                await asyncio.to_thread(_bot_api, "sendMessage", chat_id=self.chat, text=text[i : i + 3500])
+            except Exception as e:
+                print("ارسال پیام ناموفق:", repr(e), flush=True)
+        self.live.mid = None  # پیام وضعیت بعدی پایین‌تر ساخته می‌شه
+
+    async def status(self, text, progress=False):
+        await self.live.set(text, progress)
+
+    async def ask(self, text):
+        await self.say(text)
+        fut = asyncio.get_running_loop().create_future()
+        PENDING[self.chat] = fut
+        try:
+            return await asyncio.wait_for(fut, 1800)
+        finally:
+            PENDING.pop(self.chat, None)
+
+
+async def safe_handle(ctx, text):
+    try:
+        await handle_request(ctx, text)
+    except asyncio.TimeoutError:
+        await ctx.say("⌛ جوابی نرسید، درخواست لغو شد.")
+    except Exception as e:
+        traceback.print_exc()
+        await ctx.say(f"❌ خطا: {str(e) or e.__class__.__name__}")
+
+
+async def poll_bot():
+    """دستورها فقط از ربات رسمی و فقط از چت ادمین پذیرفته می‌شن."""
+    admin = get_admin()
+    if admin:
+        warn = "" if STATE["rubika"] else "\n⚠️ اتصال به حساب روبیکا انجام نشد؛ لاگ ریلوی رو ببین."
+        if not PERSISTENT:
+            warn += "\n⚠️ مسیر /data روی Volume نیست؛ با هر دیپلوی نشست و دیتابیس پاک می‌شه."
+        await Ctx(admin).say(
+            "ربات آماده است. بنویس مثلاً: سریال یاغی رو با کیفیت ۷۲۰ بذار" + warn
+        )
+    print("آماده دریافت دستور از ربات رسمی", flush=True)
+    while True:
+        try:
+            ups = await asyncio.to_thread(_bot_updates)
+        except Exception as e:
+            print("bot api error:", e, flush=True)
+            await asyncio.sleep(5)
+            continue
+        for chat, text in ups:
+            try:
+                # رمز فقط وقتی ادمین نداریم (یا RESET_ADMIN=1) ادمین تعیین می‌کنه
+                if text == LOGIN_TOKEN and (admin is None or os.getenv("RESET_ADMIN") == "1"):
+                    set_admin(chat)
+                    admin = chat
+                    await Ctx(chat).say("تأیید شد. حالا فقط از همین چت دستور می‌پذیرم.")
+                    continue
+                if chat != admin:
+                    continue  # هر کس دیگه نادیده گرفته می‌شه
+                if chat in PENDING:
+                    qi = quick_intent(text)
+                    if qi == "stop":  # «توقف» وسط سؤال، کار رو لغو می‌کنه
+                        STOP["flag"] = True
+                        if not PENDING[chat].done():
+                            PENDING[chat].set_result("لغو")
+                    elif qi == "status":
+                        await Ctx(chat).say(STATUS["text"])
+                    elif not PENDING[chat].done():
+                        PENDING[chat].set_result(text)
+                else:
+                    t = asyncio.create_task(safe_handle(Ctx(chat), text))
+                    TASKS.add(t)
+                    t.add_done_callback(TASKS.discard)
+            except Exception:
+                traceback.print_exc()
+        await asyncio.sleep(1)
+
+
+async def main():
+    await asyncio.to_thread(_drain)  # پیام‌های قدیمی فقط یک بار و قبل از لاگین
+    print("اتصال به حساب روبیکا...", flush=True)
+    try:
+        await client.start()
+        STATE["rubika"] = True
+        print("ورود به حساب روبیکا انجام شد", flush=True)
+    except Exception as e:
+        traceback.print_exc()
+        print("خطا در اتصال به روبیکا:", repr(e), flush=True)
+    await poll_bot()
+
+
+asyncio.run(main())
