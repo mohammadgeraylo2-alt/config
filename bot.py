@@ -831,17 +831,14 @@ async def poll_bot():
     """دستورها فقط از ربات رسمی و فقط از چت ادمین پذیرفته می‌شن."""
     secret = os.getenv("LOGIN_TOKEN") or "login"
     admin = get_admin()
-    try:
-        for _ in range(10):  # پیام‌های قدیمی
-            if not await asyncio.to_thread(_bot_updates):
-                break
-    except Exception:
-        pass
     if admin:
-        await asyncio.to_thread(
-            _bot_api, "sendMessage", chat_id=admin,
-            text="ربات آماده است. بنویس مثلاً: سریال یاغی رو با کیفیت ۷۲۰ بذار",
-        )
+        try:
+            await asyncio.to_thread(
+                _bot_api, "sendMessage", chat_id=admin,
+                text="ربات آماده است. بنویس مثلاً: سریال یاغی رو با کیفیت ۷۲۰ بذار",
+            )
+        except Exception as e:
+            print("خطا در پیام آماده:", repr(e), flush=True)
     print("آماده دریافت دستور از ربات رسمی", flush=True)
     while True:
         try:
@@ -851,35 +848,43 @@ async def poll_bot():
             await asyncio.sleep(5)
             continue
         for chat, text in ups:
-            if text == secret:
-                set_admin(chat)
-                admin = chat
-                await Ctx(chat).say("تأیید شد. حالا فقط از همین چت دستور می‌پذیرم.")
-                continue
-            if chat != admin:
-                continue  # هر کس دیگه نادیده گرفته می‌شه
-            if chat in PENDING:
-                if not PENDING[chat].done():
-                    PENDING[chat].set_result(text)
-            else:
-                asyncio.create_task(safe_handle(Ctx(chat), text))
+            try:
+                if text == secret:
+                    set_admin(chat)
+                    admin = chat
+                    await Ctx(chat).say("تأیید شد. حالا فقط از همین چت دستور می‌پذیرم.")
+                    continue
+                if chat != admin:
+                    continue  # هر کس دیگه نادیده گرفته می‌شه
+                if chat in PENDING:
+                    if not PENDING[chat].done():
+                        PENDING[chat].set_result(text)
+                else:
+                    asyncio.create_task(safe_handle(Ctx(chat), text))
+            except Exception as e:
+                print("خطا در پردازش پیام:", repr(e), flush=True)
         await asyncio.sleep(2)
 
 
 async def main():
     if not BOT_TOKEN:
         raise SystemExit("متغیر BOT_TOKEN لازم است")
+
+    # پیام‌های قدیمی فقط یک بار، قبل از لاگین، پاک می‌شن
+    try:
+        for _ in range(10):
+            if not await asyncio.to_thread(_bot_updates):
+                break
+    except Exception:
+        pass
+
     print("اتصال به حساب روبیکا...", flush=True)
+    try:
+        await client.start()
+        print("ورود به حساب روبیکا انجام شد", flush=True)
+    except Exception as e:
+        print("خطا در اتصال به روبیکا:", repr(e), flush=True)
 
-    async def _start():
-        try:
-            await client.start()
-            print("ورود به حساب روبیکا انجام شد", flush=True)
-        except Exception as e:
-            print("خطا در اتصال به روبیکا:", repr(e), flush=True)
-
-    asyncio.create_task(_start())
-    await asyncio.sleep(1)
     await poll_bot()
 
 
