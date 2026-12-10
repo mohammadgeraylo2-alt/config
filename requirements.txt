@@ -1,3 +1,4 @@
+# rebuild 2026-12-10
 rubpy
 playwright==1.49.0
 httpx
